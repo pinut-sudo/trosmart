@@ -312,9 +312,9 @@ export default function HomePage() {
                       className="bg-white rounded-[8px] border border-[#E5E5E5] overflow-hidden shadow-[0_1px_4px_rgba(0,0,0,0.04)] hover:shadow-[0_4px_14px_rgba(0,0,0,0.08)] transition-shadow"
                     >
                       {/* Batdongsan VIP Multi-Photo Mosaic */}
-                      <Link href={`/rooms/${room.id}`} className="block relative group">
-                        <div className="grid grid-cols-12 gap-[2px] h-[220px] sm:h-[250px] bg-[#EAEAEA]">
-                          <div className="col-span-8 relative overflow-hidden">
+                      <Link href={`/rooms/${room.id}`} className="block relative group overflow-hidden">
+                        <div className="grid grid-cols-12 gap-[2px] h-[220px] sm:h-[250px] bg-[#EAEAEA] overflow-hidden">
+                          <div className="col-span-8 h-full min-h-0 relative overflow-hidden">
                             {/* eslint-disable-next-line @next/next/no-img-element */}
                             <img
                               src={gallery[0]}
@@ -322,8 +322,8 @@ export default function HomePage() {
                               className="w-full h-full object-cover group-hover:scale-[1.02] transition-transform duration-300"
                             />
                           </div>
-                          <div className="col-span-4 grid grid-rows-2 gap-[2px]">
-                            <div className="relative overflow-hidden">
+                          <div className="col-span-4 h-full min-h-0 grid grid-rows-2 gap-[2px]">
+                            <div className="relative h-full min-h-0 overflow-hidden">
                               {/* eslint-disable-next-line @next/next/no-img-element */}
                               <img
                                 src={gallery[1]}
@@ -331,7 +331,7 @@ export default function HomePage() {
                                 className="w-full h-full object-cover"
                               />
                             </div>
-                            <div className="relative overflow-hidden">
+                            <div className="relative h-full min-h-0 overflow-hidden">
                               {/* eslint-disable-next-line @next/next/no-img-element */}
                               <img
                                 src={gallery[2]}
