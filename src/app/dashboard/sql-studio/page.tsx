@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import {
   Play,
   Download,
@@ -10,6 +10,7 @@ import {
   GitBranch,
   Terminal,
   FileSpreadsheet,
+  Server,
 } from "lucide-react";
 import { useApp } from "@/context/AppContext";
 import { dbEngine } from "@/lib/db/engine";
@@ -87,9 +88,27 @@ const ERD_EDGES: [string, string][] = [
 export default function SqlStudioPage() {
   const { dbReady, session, refreshTick } = useApp();
   const [activeTab, setActiveTab] = useState<"CONSOLE" | "ERD">("CONSOLE");
+  const [engineMode, setEngineMode] = useState<"sqlite" | "mssql">("sqlite");
+  const [mssqlStatus, setMssqlStatus] = useState<{
+    connected: boolean;
+    serverName?: string | null;
+    databaseName?: string | null;
+    tableCount?: number;
+    message?: string;
+  }>({ connected: false });
   const [sql, setSql] = useState(PRESET_QUERIES[0].sql);
   const [result, setResult] = useState<SqlExecutionResult | null>(null);
+  const [running, setRunning] = useState(false);
   const [statusMsg, setStatusMsg] = useState("");
+
+  useEffect(() => {
+    fetch("/api/mssql/status")
+      .then((r) => r.json())
+      .then((data) => {
+        setMssqlStatus(data);
+      })
+      .catch(() => setMssqlStatus({ connected: false }));
+  }, []);
 
   const tables = useMemo(() => {
     if (!dbReady || !dbEngine.isReady()) return [] as { name: string; type: string }[];
@@ -101,6 +120,33 @@ export default function SqlStudioPage() {
   const handleRun = async (queryOverride?: string) => {
     const q = queryOverride ?? sql;
     const isAdmin = session?.user.role === "ADMIN";
+
+    if (engineMode === "mssql") {
+      setRunning(true);
+      try {
+        const resp = await fetch("/api/mssql/query", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ sql: q, role: session?.user.role ?? "LANDLORD" }),
+        });
+        const data = (await resp.json()) as SqlExecutionResult;
+        setResult(data);
+      } catch (err) {
+        setResult({
+          columns: [],
+          rows: [],
+          rowCount: 0,
+          executionMs: 0,
+          isMutation: false,
+          changes: 0,
+          error: err instanceof Error ? err.message : "Lỗi kết nối API MS SQL Server",
+        });
+      } finally {
+        setRunning(false);
+      }
+      return;
+    }
+
     if (!isAdmin && /\bDROP\s+(TABLE|VIEW)\b/i.test(q)) {
       setResult({
         columns: [],
@@ -206,28 +252,63 @@ export default function SqlStudioPage() {
         </div>
       </div>
 
-      {/* Mode Tabs */}
-      <div className="flex items-center gap-2 border-b border-[#EBEBEB] pb-3">
-        <button
-          onClick={() => setActiveTab("CONSOLE")}
-          className={`px-3.5 py-2 rounded-[5px] text-xs font-medium inline-flex items-center gap-1.5 transition-colors ${
-            activeTab === "CONSOLE"
-              ? "bg-[#111111] text-white"
-              : "bg-white border border-[#E5E5E5] text-[#525252] hover:text-[#111111]"
-          }`}
-        >
-          <Terminal className="w-3.5 h-3.5" /> SQL Query Console
-        </button>
-        <button
-          onClick={() => setActiveTab("ERD")}
-          className={`px-3.5 py-2 rounded-[5px] text-xs font-medium inline-flex items-center gap-1.5 transition-colors ${
-            activeTab === "ERD"
-              ? "bg-[#111111] text-white"
-              : "bg-white border border-[#E5E5E5] text-[#525252] hover:text-[#111111]"
-          }`}
-        >
-          <GitBranch className="w-3.5 h-3.5" /> Sơ đồ ERD (17 Bảng)
-        </button>
+      {/* Mode Tabs + Database Engine Switcher */}
+      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#EBEBEB] pb-3">
+        <div className="flex items-center gap-2">
+          <button
+            onClick={() => setActiveTab("CONSOLE")}
+            className={`px-3.5 py-2 rounded-[5px] text-xs font-medium inline-flex items-center gap-1.5 transition-colors ${
+              activeTab === "CONSOLE"
+                ? "bg-[#111111] text-white"
+                : "bg-white border border-[#E5E5E5] text-[#525252] hover:text-[#111111]"
+            }`}
+          >
+            <Terminal className="w-3.5 h-3.5" /> SQL Query Console
+          </button>
+          <button
+            onClick={() => setActiveTab("ERD")}
+            className={`px-3.5 py-2 rounded-[5px] text-xs font-medium inline-flex items-center gap-1.5 transition-colors ${
+              activeTab === "ERD"
+                ? "bg-[#111111] text-white"
+                : "bg-white border border-[#E5E5E5] text-[#525252] hover:text-[#111111]"
+            }`}
+          >
+            <GitBranch className="w-3.5 h-3.5" /> Sơ đồ ERD (17 Bảng)
+          </button>
+        </div>
+
+        {/* Engine Toggle: SQLite WASM vs Local Microsoft SQL Server */}
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="inline-flex rounded-[5px] border border-[#E5E5E5] bg-[#FAFAFA] p-0.5 text-[11.5px]">
+            <button
+              type="button"
+              onClick={() => setEngineMode("sqlite")}
+              className={`px-2.5 py-1 rounded-[4px] font-medium transition-colors ${
+                engineMode === "sqlite" ? "bg-[#111111] text-white" : "text-[#525252] hover:text-[#111111]"
+              }`}
+            >
+              SQLite WASM
+            </button>
+            <button
+              type="button"
+              disabled={!mssqlStatus.connected}
+              onClick={() => setEngineMode("mssql")}
+              title={mssqlStatus.message || "Microsoft SQL Server Local"}
+              className={`px-2.5 py-1 rounded-[4px] font-medium inline-flex items-center gap-1 transition-colors disabled:opacity-45 ${
+                engineMode === "mssql" ? "bg-[#E03C31] text-white" : "text-[#525252] hover:text-[#111111]"
+              }`}
+            >
+              <Server className="w-3 h-3" />
+              MS SQL Local {mssqlStatus.connected ? `(${mssqlStatus.databaseName})` : "(Offline)"}
+            </button>
+          </div>
+          {mssqlStatus.connected && (
+            <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-[#F0FDF4] border border-[#DCFCE7] text-[11px] font-semibold text-[#16A34A]">
+              <span className="w-1.5 h-1.5 rounded-full bg-[#16A34A] animate-pulse" />
+              {mssqlStatus.serverName} · {mssqlStatus.tableCount} bảng
+            </span>
+          )}
+        </div>
       </div>
 
       {statusMsg && (
@@ -289,8 +370,8 @@ export default function SqlStudioPage() {
                 <span className="text-[11px] text-[#8A8A8A]">
                   Hỗ trợ SELECT, JOIN, VIEW, INSERT, UPDATE, DELETE (PRAGMA foreign_keys = ON · RBAC Protected)
                 </span>
-                <button onClick={() => handleRun()} className="urbn-btn-primary text-xs">
-                  <Play className="w-3.5 h-3.5" /> Chạy truy vấn
+                <button onClick={() => handleRun()} disabled={running} className="urbn-btn-primary text-xs">
+                  <Play className="w-3.5 h-3.5" /> {running ? "Đang chạy..." : engineMode === "mssql" ? "Chạy trên MS SQL Local" : "Chạy truy vấn"}
                 </button>
               </div>
             </div>

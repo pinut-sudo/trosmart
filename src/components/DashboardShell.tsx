@@ -304,7 +304,7 @@ export function DashboardShell({ children }: { children: React.ReactNode }) {
           </div>
         </header>
 
-        <main className="flex-1 p-4 lg:p-7 max-w-[1440px] w-full mx-auto">
+        <main className="flex-1 p-4 lg:p-7 pb-24 max-w-[1440px] w-full mx-auto">
           {allowed ? (
             children
           ) : (

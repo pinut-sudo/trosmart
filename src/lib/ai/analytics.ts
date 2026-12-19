@@ -446,80 +446,510 @@ ORDER BY vb.preferred_date ASC;`;
 }
 
 /**
- * 4. AI CHATBOT FOR VISITORS & TENANTS:
- * Answers questions about vacant rooms, prices, rules, services, booking, and personal bills.
+ * 4. SMART AI CHATBOT FOR VISITORS, TENANTS & LANDLORDS:
+ * Multi-turn conversational memory, Vietnamese NLP budget/district/amenity parser,
+ * clickable room cards, room comparison, monthly total cost estimator, and role-aware SQL queries.
  */
-export function answerChatbotQuestion(message: string, tenantId?: number | null): string {
-  const norm = message
+export interface ChatbotRoomCard {
+  id: number;
+  room_code: string;
+  name: string;
+  property_name: string;
+  district: string;
+  area_m2: number;
+  base_price: number;
+  max_occupants: number;
+  status: string;
+  amenities: string;
+  electricity_price: number;
+  water_price: number;
+}
+
+export interface ChatbotContext {
+  lastRoomCode?: string;
+  lastDistrict?: string;
+  lastBudgetMax?: number;
+  role?: "ADMIN" | "LANDLORD" | "TENANT" | "GUEST";
+  tenantId?: number | null;
+}
+
+export interface ChatbotReply {
+  text: string;
+  rooms?: ChatbotRoomCard[];
+  suggestions: string[];
+  nextContext: ChatbotContext;
+  sqlUsed?: string;
+}
+
+function normalizeVN(str: string): string {
+  return str
     .toLowerCase()
     .normalize("NFD")
     .replace(/[\u0300-\u036f]/g, "")
     .replace(/đ/g, "d");
+}
 
-  if (norm.includes("noi quy") || norm.includes("gio giac") || norm.includes("thu cung") || norm.includes("quy dinh")) {
-    const props = dbEngine.query<{ name: string; rules: string }>("SELECT name, rules FROM properties");
-    return props.map((p) => `📋 **${p.name}**:\n${p.rules}`).join("\n\n");
+function parseVietnameseBudget(norm: string): { min?: number; max?: number } {
+  // Handle "tu X den Y trieu/tr"
+  const rangeMatch = norm.match(/tu\s*(\d+(?:[.,]\d+)?)\s*(?:tr|trieu)?\s*(?:den|toi|-)\s*(\d+(?:[.,]\d+)?)\s*(?:tr|trieu|m)?/);
+  if (rangeMatch) {
+    const a = parseFloat(rangeMatch[1].replace(",", ".")) * 1000000;
+    const b = parseFloat(rangeMatch[2].replace(",", ".")) * 1000000;
+    return { min: Math.min(a, b), max: Math.max(a, b) };
+  }
+  // Handle shorthand like "3tr5" -> 3,500,000
+  const shortMatch = norm.match(/(\d+)\s*tr\s*(\d)/);
+  if (shortMatch) {
+    const val = (parseInt(shortMatch[1], 10) + parseInt(shortMatch[2], 10) / 10) * 1000000;
+    if (norm.includes("tren") || norm.includes("hon")) return { min: val };
+    if (norm.includes("duoi") || norm.includes("toi da") || norm.includes("khong qua") || norm.includes("<")) return { max: val };
+    return { min: val - 600000, max: val + 600000 };
+  }
+  const singleMatch = norm.match(/(\d+(?:[.,]\d+)?)\s*(?:trieu|tr\b|m\b)/);
+  if (singleMatch) {
+    const val = parseFloat(singleMatch[1].replace(",", ".")) * 1000000;
+    if (norm.includes("tren") || norm.includes("hon") || norm.includes(">")) return { min: val };
+    if (norm.includes("duoi") || norm.includes("toi da") || norm.includes("khong qua") || norm.includes("<") || norm.includes("re")) {
+      return { max: val };
+    }
+    return { min: val - 700000, max: val + 700000 };
+  }
+  return {};
+}
+
+function queryRoomByCode(code: string): ChatbotRoomCard | null {
+  return dbEngine.queryOne<ChatbotRoomCard>(
+    `SELECT r.id, r.room_code, r.name, p.name AS property_name, p.district,
+            r.area_m2, r.base_price, r.max_occupants, r.status, r.amenities,
+            p.electricity_price, p.water_price
+     FROM rooms r JOIN properties p ON r.property_id = p.id
+     WHERE UPPER(r.room_code) = UPPER(?)`,
+    [code]
+  );
+}
+
+export function smartChatbotReply(message: string, ctx: ChatbotContext = {}): ChatbotReply {
+  const raw = message.trim();
+  const norm = normalizeVN(raw);
+  const nextContext: ChatbotContext = { ...ctx };
+  const isManager = ctx.role === "ADMIN" || ctx.role === "LANDLORD";
+
+  // 0. Greetings / Help
+  if (/^(xin chao|chao|hello|hi|hey|alo|bat dau|help|giup)\b/.test(norm) && norm.length < 28) {
+    return {
+      text: isManager
+        ? `Chào anh/chị quản lý! Tôi là **TroSmart AI**. Anh/chị có thể hỏi ngay dữ liệu kinh doanh (công nợ, điện tăng >30%, lợi nhuận 6 tháng, hợp đồng sắp hết hạn) hoặc tìm phòng, ước tính chi phí!`
+        : `Xin chào! Tôi là **Trợ lý AI TroSmart**.\nTôi có thể giúp bạn **tìm phòng theo nhu cầu** (VD: *"Tìm phòng có ban công dưới 4 triệu ở Thủ Đức"*), **so sánh phòng**, **ước tính tổng tiền 1 tháng**, xem **nội quy & giá dịch vụ**, hoặc tra cứu **hóa đơn cá nhân**!`,
+      suggestions: isManager
+        ? [
+            "Tháng này phòng nào chưa đóng tiền?",
+            "Phòng nào tiêu thụ điện tăng trên 30%?",
+            "Tổng lợi nhuận 6 tháng gần nhất?",
+            "Có bao nhiêu hợp đồng sắp hết hạn?",
+          ]
+        : [
+            "Tìm phòng trống dưới 4 triệu ở Thủ Đức",
+            "So sánh phòng A103 và A204",
+            "Ước tính chi phí 1 tháng phòng A204",
+            "Bảng giá điện nước & nội quy?",
+          ],
+      nextContext,
+    };
   }
 
-  if (norm.includes("dien") || norm.includes("nuoc") || norm.includes("dich vu") || norm.includes("wifi") || norm.includes("gui xe")) {
+  // 1. Role-aware Business Intelligence for Landlord/Admin
+  if (
+    isManager &&
+    (norm.includes("chua dong") ||
+      norm.includes("cong no") ||
+      norm.includes("loi nhuan") ||
+      norm.includes("doanh thu") ||
+      norm.includes("het han") ||
+      norm.includes("tang tren") ||
+      norm.includes("bat thuong") ||
+      norm.includes("ty le lap day") ||
+      norm.includes("lich hen") ||
+      norm.includes("su co dang mo"))
+  ) {
+    const aiRes = askNaturalLanguageAssistant(raw);
+    return {
+      text: aiRes.answer,
+      sqlUsed: aiRes.sql,
+      suggestions: [
+        "Tháng này phòng nào chưa đóng tiền?",
+        "Phòng nào điện tăng trên 30% so với tháng trước?",
+        "Có bao nhiêu hợp đồng hết hạn trong 30 ngày tới?",
+        "Tổng lợi nhuận 6 tháng gần nhất là bao nhiêu?",
+      ],
+      nextContext,
+    };
+  }
+
+  // 2. Room Comparison ("so sanh A103 va A204" or "so sanh Khu Xanh va Sunrise")
+  const mentionedCodes = Array.from(new Set((raw.toUpperCase().match(/\b[AB]\d{3}\b/g) ?? [])));
+  if (norm.includes("so sanh")) {
+    if (mentionedCodes.length >= 2) {
+      const r1 = queryRoomByCode(mentionedCodes[0]);
+      const r2 = queryRoomByCode(mentionedCodes[1]);
+      if (r1 && r2) {
+        const diffPrice = r2.base_price - r1.base_price;
+        const p1m2 = Math.round(r1.base_price / r1.area_m2);
+        const p2m2 = Math.round(r2.base_price / r2.area_m2);
+        nextContext.lastRoomCode = r1.room_code;
+        return {
+          text:
+            `📊 **So sánh chi tiết ${r1.room_code} vs ${r2.room_code}:**\n\n` +
+            `• **${r1.room_code}** (${r1.property_name}): **${formatVND(r1.base_price)}/tháng** · ${r1.area_m2}m² (${formatVND(p1m2)}/m²) · Tối đa ${r1.max_occupants} người · Điện ${formatVND(r1.electricity_price)} · Trạng thái: ${r1.status}\n` +
+            `• **${r2.room_code}** (${r2.property_name}): **${formatVND(r2.base_price)}/tháng** · ${r2.area_m2}m² (${formatVND(p2m2)}/m²) · Tối đa ${r2.max_occupants} người · Điện ${formatVND(r2.electricity_price)} · Trạng thái: ${r2.status}\n\n` +
+            `💡 **Nhận xét AI:** ${diffPrice === 0 ? "Hai phòng có giá thuê ngang nhau." : diffPrice > 0 ? `**${r1.room_code}** tiết kiệm hơn **${formatVND(diffPrice)}/tháng**, còn **${r2.room_code}** rộng ${r2.area_m2}m² với tiện ích cao hơn.` : `**${r2.room_code}** tiết kiệm hơn **${formatVND(Math.abs(diffPrice))}/tháng**.`}`,
+          rooms: [r1, r2],
+          suggestions: [
+            `Ước tính chi phí 1 tháng phòng ${r1.room_code}`,
+            `Ước tính chi phí 1 tháng phòng ${r2.room_code}`,
+            "Đặt lịch xem phòng như thế nào?",
+          ],
+          nextContext,
+        };
+      }
+    }
+    // Compare properties
+    const props = dbEngine.query<{ name: string; district: string; electricity_price: number; water_price: number }>(
+      "SELECT name, district, electricity_price, water_price FROM properties ORDER BY id ASC"
+    );
+    if (props.length >= 2) {
+      return {
+        text:
+          `🏢 **So sánh 2 khu trọ nổi bật của TroSmart:**\n\n` +
+          `1. **${props[0].name}** (${props[0].district}): Phù hợp sinh viên & nhân sự mới, giá từ **2,9 – 4,1 triệu/tháng**, điện **${formatVND(props[0].electricity_price)}/kWh**, nước **${formatVND(props[0].water_price)}/m³**.\n` +
+          `2. **${props[1].name}** (${props[1].district}): Căn hộ mini có thang máy & bếp từ gần Q.1, giá **5,2 – 5,8 triệu/tháng**, điện **${formatVND(props[1].electricity_price)}/kWh**, nước **${formatVND(props[1].water_price)}/m³**.`,
+        suggestions: ["Tìm phòng trống ở Thủ Đức", "Tìm phòng trống ở Bình Thạnh", "So sánh phòng A103 và B202"],
+        nextContext,
+      };
+    }
+  }
+
+  // 3. Monthly Total Cost Estimator ("uoc tinh chi phi", "tong tien 1 thang", "tinh tien")
+  if (norm.includes("uoc tinh") || norm.includes("tong chi phi") || norm.includes("tong tien 1 thang") || norm.includes("tinh tien phong")) {
+    const targetCode = mentionedCodes[0] ?? ctx.lastRoomCode ?? "A204";
+    const room = queryRoomByCode(targetCode);
+    if (room) {
+      const elecMatch = norm.match(/(\d+)\s*(?:so dien|kwh|chu dien)/);
+      const waterMatch = norm.match(/(\d+)\s*(?:khoi|m3|so nuoc)/);
+      const elecKwh = elecMatch ? parseInt(elecMatch[1], 10) : 110;
+      const waterM3 = waterMatch ? parseInt(waterMatch[1], 10) : 9;
+
+      const fixedSvcs = dbEngine.query<{ name: string; unit_price: number }>(
+        `SELECT s.name, s.unit_price FROM services s
+         JOIN rooms r ON r.property_id = s.property_id
+         WHERE r.id = ? AND s.pricing_type != 'PER_UNIT' AND s.is_active = 1`,
+        [room.id]
+      );
+      const elecCost = elecKwh * room.electricity_price;
+      const waterCost = waterM3 * room.water_price;
+      const svcCost = fixedSvcs.reduce((s, x) => s + x.unit_price, 0);
+      const grandTotal = room.base_price + elecCost + waterCost + svcCost;
+
+      nextContext.lastRoomCode = room.room_code;
+      return {
+        text:
+          `🧮 **Ước tính tổng chi phí 1 tháng — Phòng ${room.room_code} (${room.property_name}):**\n` +
+          `• Tiền thuê phòng: **${formatVND(room.base_price)}**\n` +
+          `• Tiền điện (~${elecKwh} kWh × ${formatVND(room.electricity_price)}): **${formatVND(elecCost)}**\n` +
+          `• Tiền nước (~${waterM3} m³ × ${formatVND(room.water_price)}): **${formatVND(waterCost)}**\n` +
+          `• Dịch vụ cố định (${fixedSvcs.map((s) => s.name).join(", ")}): **${formatVND(svcCost)}**\n` +
+          `👉 **Tổng dự kiến: ${formatVND(grandTotal)} / tháng**\n` +
+          `*(Tiền cọc tiêu chuẩn: 1 tháng tiền phòng = ${formatVND(room.base_price)})*`,
+        rooms: [room],
+        suggestions: [
+          `Ước tính ${room.room_code} nếu dùng 150 kWh điện 12 khối nước`,
+          `Nội quy khu ${room.property_name.includes("Xanh") ? "Nhà Trọ Xanh" : "Sunrise"}?`,
+          "Tìm phòng khác rẻ hơn",
+        ],
+        nextContext,
+      };
+    }
+  }
+
+  // 4. Specific Room Code Lookup (e.g. "Phòng A204 thế nào?", "Chi tiết B202")
+  if (mentionedCodes.length === 1 && !norm.includes("so sanh")) {
+    const room = queryRoomByCode(mentionedCodes[0]);
+    if (room) {
+      nextContext.lastRoomCode = room.room_code;
+      return {
+        text:
+          `🏠 **Thông tin chi tiết phòng ${room.room_code} — ${room.name}:**\n` +
+          `• Khu trọ: **${room.property_name}** (${room.district})\n` +
+          `• Giá thuê: **${formatVND(room.base_price)}/tháng** · Diện tích: **${room.area_m2} m²** · Tối đa **${room.max_occupants} người**\n` +
+          `• Điện: ${formatVND(room.electricity_price)}/kWh · Nước: ${formatVND(room.water_price)}/m³\n` +
+          `• Tiện ích: ${room.amenities}\n` +
+          `• Trạng thái hiện tại: **${room.status === "AVAILABLE" ? "Còn trống — sẵn sàng nhận ngay" : room.status}**`,
+        rooms: [room],
+        suggestions: [
+          `Ước tính chi phí 1 tháng phòng ${room.room_code}`,
+          `So sánh ${room.room_code} và ${room.room_code === "A103" ? "A204" : "A103"}`,
+          "Nội quy khu trọ là gì?",
+        ],
+        nextContext,
+      };
+    }
+  }
+
+  // 5. Personal Invoice / Contract / Meter check for logged-in TENANT
+  if (
+    norm.includes("hoa don") ||
+    norm.includes("tien phong cua toi") ||
+    norm.includes("hop dong cua toi") ||
+    norm.includes("dong tien")
+  ) {
+    if (ctx.tenantId) {
+      const inv = dbEngine.queryOne<{
+        invoice_code: string;
+        billing_month: string;
+        total_amount: number;
+        paid_amount: number;
+        debt_amount: number;
+        status: string;
+        due_date: string;
+      }>("SELECT * FROM invoices WHERE tenant_id = ? ORDER BY billing_month DESC LIMIT 1", [ctx.tenantId]);
+      const contract = dbEngine.queryOne<{ contract_code: string; end_date: string; room_code: string }>(
+        `SELECT c.contract_code, c.end_date, r.room_code
+         FROM contracts c JOIN rooms r ON c.room_id = r.id
+         WHERE c.tenant_id = ? AND c.status = 'ACTIVE' LIMIT 1`,
+        [ctx.tenantId]
+      );
+      if (inv) {
+        return {
+          text:
+            `🧾 **Hóa đơn mới nhất của bạn (${inv.invoice_code} — Kỳ ${inv.billing_month}):**\n` +
+            (contract ? `• Phòng đang thuê: **${contract.room_code}** (HĐ ${contract.contract_code}, hết hạn ${contract.end_date})\n` : "") +
+            `• Tổng phải trả: **${formatVND(inv.total_amount)}** · Đã đóng: **${formatVND(inv.paid_amount)}**\n` +
+            `• **Còn nợ: ${formatVND(inv.debt_amount)}** (Hạn đóng: ${inv.due_date} · Trạng thái: **${inv.status}**)\n` +
+            `👉 Vào mục **Thanh toán & Công nợ** để quét mã VietQR / MoMo / VNPay.`,
+          suggestions: ["Bảng giá điện nước & dịch vụ?", "Cách báo sự cố sửa chữa", "Nội quy khu trọ"],
+          nextContext,
+        };
+      }
+    }
+    return {
+      text: "🧾 Tiền phòng được chốt chỉ số điện nước vào cuối tháng và thanh toán trước ngày **05 hàng tháng** qua **Chuyển khoản VietQR, MoMo, VNPay hoặc Tiền mặt**. Hãy đăng nhập bằng tài khoản Người thuê (`nguoithue@trosmart.vn`) để xem hóa đơn chi tiết của riêng bạn!",
+      suggestions: ["Tìm phòng trống dưới 4 triệu", "Bảng giá điện nước & dịch vụ?", "Nội quy khu trọ"],
+      nextContext,
+    };
+  }
+
+  // 6. Rules & Regulations
+  if (norm.includes("noi quy") || norm.includes("gio giac") || norm.includes("thu cung") || norm.includes("quy dinh") || norm.includes("dong cong")) {
+    const props = dbEngine.query<{ name: string; rules: string }>("SELECT name, rules FROM properties ORDER BY id ASC");
+    const filteredProps = norm.includes("sunrise") || norm.includes("binh thanh")
+      ? props.filter((p) => p.name.includes("Sunrise"))
+      : norm.includes("xanh") || norm.includes("thu duc")
+      ? props.filter((p) => p.name.includes("Xanh"))
+      : props;
+    return {
+      text: filteredProps.map((p) => `📋 **Nội quy ${p.name}:**\n${p.rules}`).join("\n\n"),
+      suggestions: ["Bảng giá điện nước & dịch vụ?", "Hiện còn phòng trống nào?", "Đặt lịch xem phòng như thế nào?"],
+      nextContext,
+    };
+  }
+
+  // 7. Utility & Service Prices (Context-aware if user asked "ở đó điện nước bao nhiêu?")
+  if (
+    (norm.includes("dien") || norm.includes("nuoc") || norm.includes("dich vu") || norm.includes("wifi") || norm.includes("gui xe") || norm.includes("ve sinh")) &&
+    !norm.includes("tang") &&
+    !norm.includes("bat thuong")
+  ) {
     const svcs = dbEngine.query<{ prop: string; name: string; unit_price: number; unit: string }>(`
       SELECT p.name AS prop, s.name, s.unit_price, s.unit
       FROM services s JOIN properties p ON s.property_id = p.id
       WHERE s.is_active = 1
       ORDER BY p.id, s.id
     `);
-    const lines = svcs.map((s) => `• ${s.prop} – ${s.name}: ${formatVND(s.unit_price)} / ${s.unit}`);
-    return `💡 **Bảng giá dịch vụ hiện hành:**\n${lines.join("\n")}`;
-  }
-
-  if (norm.includes("hoa don") || norm.includes("tien phong") || norm.includes("dong tien")) {
-    if (tenantId) {
-      const inv = dbEngine.queryOne<{
-        invoice_code: string;
-        billing_month: string;
-        total_amount: number;
-        debt_amount: number;
-        status: string;
-        due_date: string;
-      }>("SELECT * FROM invoices WHERE tenant_id = ? ORDER BY billing_month DESC LIMIT 1", [tenantId]);
-      if (inv) {
-        return `🧾 Hóa đơn gần nhất của bạn là **${inv.invoice_code}** (tháng ${inv.billing_month}):\n• Tổng tiền: ${formatVND(inv.total_amount)}\n• Còn nợ: ${formatVND(inv.debt_amount)}\n• Hạn đóng: ${inv.due_date}\n• Trạng thái: ${inv.status}\nBạn có thể vào mục **Thanh toán** trong bảng điều khiển để xem QR chuyển khoản.`;
-      }
+    const grouped = new Map<string, string[]>();
+    for (const s of svcs) {
+      const arr = grouped.get(s.prop) ?? [];
+      arr.push(`• ${s.name}: **${formatVND(s.unit_price)}** / ${s.unit}`);
+      grouped.set(s.prop, arr);
     }
-    return "🧾 Tiền phòng được chốt chỉ số điện nước vào cuối tháng và thanh toán trước ngày 05 hàng tháng qua Chuyển khoản ngân hàng, MoMo, VNPay hoặc Tiền mặt. Đăng nhập tài khoản Người thuê để xem hóa đơn chi tiết của riêng bạn!";
+    const blocks = Array.from(grouped.entries()).map(([prop, lines]) => `💡 **${prop}:**\n${lines.join("\n")}`);
+    return {
+      text: blocks.join("\n\n"),
+      suggestions: [
+        `Ước tính chi phí 1 tháng phòng ${ctx.lastRoomCode ?? "A103"}`,
+        "Tìm phòng trống dưới 4 triệu",
+        "Nội quy khu trọ?",
+      ],
+      nextContext,
+    };
   }
 
-  if (norm.includes("phong trong") || norm.includes("gia phong") || norm.includes("thue phong") || norm.includes("xem phong") || norm.includes("con phong")) {
-    const rooms = dbEngine.query<{
-      room_code: string;
-      name: string;
-      base_price: number;
-      area_m2: number;
-      prop: string;
-      district: string;
-    }>(`
-      SELECT r.room_code, r.name, r.base_price, r.area_m2, p.name AS prop, p.district
-      FROM rooms r JOIN properties p ON r.property_id = p.id
-      WHERE r.status = 'AVAILABLE' AND r.is_public_listed = 1
-      ORDER BY r.base_price ASC
-    `);
-    if (rooms.length === 0) {
-      return "Hiện tại tất cả các phòng đều đã được thuê. Bạn vui lòng để lại số điện thoại để chủ trọ liên hệ khi có phòng trống!";
+  // 8. Maintenance / Repair Guide (use word boundaries so "phong" never matches "hong"!)
+  if (
+    /\b(su co|sua chua|hu hong|bi hong|bao hong|chay nuoc|ro ri|khong hoat dong)\b/.test(norm) &&
+    !norm.includes("tim phong") &&
+    !norm.includes("phong trong")
+  ) {
+    return {
+      text: "🔧 **Hướng dẫn báo sự cố & sửa chữa nhanh:**\n1. Đăng nhập tài khoản Người thuê → chọn mục **Sự cố & Sửa chữa**.\n2. Bấm **Báo sự cố mới**, chọn danh mục (Điện nước, Điện lạnh, Nội thất...) và mức độ ưu tiên.\n3. Chủ nhà trọ nhận thông báo thời gian thực và cử kỹ thuật viên xử lý trong vòng **24 giờ**.",
+      suggestions: ["Kiểm tra hóa đơn của tôi", "Nội quy khu trọ", "Hiện còn phòng trống nào?"],
+      nextContext,
+    };
+  }
+
+  // 9. Viewing Booking Instructions
+  if ((norm.includes("dat lich") || norm.includes("xem phong") || norm.includes("coc")) && !norm.includes("phong trong") && !norm.includes("tim")) {
+    return {
+      text: "📅 **Cách đặt lịch xem phòng trực tuyến (miễn phí):**\n1. Bấm vào bất kỳ phòng trống nào (VD: **A103**, **A204**, **A304**, **B202**) ngay trên trang chủ hoặc thẻ gợi ý bên dưới.\n2. Chọn ngày, khung giờ xem và để lại SĐT — Chủ nhà trọ (**Nguyễn Văn Minh · 0909 123 456**) sẽ nhận thông báo tức thì và xác nhận lịch hẹn!\n3. Tiền cọc giữ chỗ/ký hợp đồng: **1 tháng tiền phòng**, hoàn trả 100% khi thanh lý đúng hạn.",
+      suggestions: ["Hiện còn phòng trống nào?", "Tìm phòng ở Bình Thạnh", "Ước tính chi phí phòng A204"],
+      nextContext,
+    };
+  }
+
+  // 10. SMART MULTI-CRITERIA ROOM SEARCH & RECOMMENDATION (NLP -> Parameterized SQL!)
+  const budget = parseVietnameseBudget(norm);
+  const wantThuDuc = norm.includes("thu duc") || norm.includes("khu xanh") || norm.includes("lang dai hoc");
+  const wantBinhThanh = norm.includes("binh thanh") || norm.includes("sunrise") || norm.includes("can ho") || norm.includes("studio");
+  const wantBalcony = norm.includes("ban cong");
+  const wantAc = norm.includes("may lanh") || norm.includes("dieu hoa");
+  const wantFridge = norm.includes("tu lanh");
+  const wantElevator = norm.includes("thang may");
+  const wantLoft = norm.includes("gac lung") || norm.includes("gac");
+  const wantCheap = norm.includes("re nhat") || norm.includes("gia re") || norm.includes("tiet kiem") || norm.includes("sinh vien");
+  const occMatch = norm.match(/(\d+)\s*nguoi/);
+  const minOcc = occMatch ? parseInt(occMatch[1], 10) : norm.includes("o ghep") || norm.includes("nhom") ? 3 : 0;
+  const areaMatch = norm.match(/(?:tren|hon|>)\s*(\d+)\s*m2?/);
+  const minArea = areaMatch ? parseInt(areaMatch[1], 10) : 0;
+
+  const isRoomSearch =
+    norm.includes("phong") ||
+    norm.includes("tim") ||
+    norm.includes("thue") ||
+    norm.includes("goi y") ||
+    norm.includes("tu van") ||
+    wantThuDuc ||
+    wantBinhThanh ||
+    wantBalcony ||
+    wantElevator ||
+    wantCheap ||
+    budget.max !== undefined ||
+    budget.min !== undefined ||
+    minOcc > 0;
+
+  if (isRoomSearch) {
+    const where: string[] = [];
+    const params: (string | number)[] = [];
+    const includeAllStatus = norm.includes("tat ca phong") || norm.includes("dang thue");
+    if (!includeAllStatus) {
+      where.push("r.status = 'AVAILABLE'");
     }
-    const list = rooms
-      .map(
-        (r) =>
-          `🏠 **${r.room_code}** (${r.prop}, ${r.district}) – ${r.area_m2}m² – **${formatVND(r.base_price)}/tháng**`
-      )
-      .join("\n");
-    return `Hiện có **${rooms.length} phòng trống** sẵn sàng dọn vào ở ngay:\n${list}\n\n👉 Bạn có thể bấm nút **"Đặt lịch xem phòng"** ngay trên trang chủ để hẹn lịch trực tuyến!`;
+    if (wantThuDuc && !wantBinhThanh) {
+      where.push("p.district LIKE ?");
+      params.push("%Thủ Đức%");
+      nextContext.lastDistrict = "Thủ Đức";
+    } else if (wantBinhThanh && !wantThuDuc) {
+      where.push("p.district LIKE ?");
+      params.push("%Bình Thạnh%");
+      nextContext.lastDistrict = "Bình Thạnh";
+    }
+    if (budget.max !== undefined) {
+      where.push("r.base_price <= ?");
+      params.push(budget.max);
+      nextContext.lastBudgetMax = budget.max;
+    }
+    if (budget.min !== undefined) {
+      where.push("r.base_price >= ?");
+      params.push(budget.min);
+    }
+    if (wantBalcony) {
+      where.push("lower(r.amenities) LIKE ?");
+      params.push("%ban công%");
+    }
+    if (wantAc) {
+      where.push("lower(r.amenities) LIKE ?");
+      params.push("%máy lạnh%");
+    }
+    if (wantFridge) {
+      where.push("lower(r.amenities) LIKE ?");
+      params.push("%tủ lạnh%");
+    }
+    if (wantElevator) {
+      where.push("lower(r.amenities) LIKE ?");
+      params.push("%thang máy%");
+    }
+    if (wantLoft) {
+      where.push("lower(r.amenities) LIKE ?");
+      params.push("%gác lửng%");
+    }
+    if (minOcc > 0) {
+      where.push("r.max_occupants >= ?");
+      params.push(minOcc);
+    }
+    if (minArea > 0) {
+      where.push("r.area_m2 >= ?");
+      params.push(minArea);
+    }
+
+    const whereSql = where.length > 0 ? `WHERE ${where.join(" AND ")}` : "";
+    const orderSql = wantCheap || budget.max ? "ORDER BY r.base_price ASC" : "ORDER BY r.base_price DESC";
+    const fullSql = `SELECT r.id, r.room_code, r.name, p.name AS property_name, p.district,
+       r.area_m2, r.base_price, r.max_occupants, r.status, r.amenities,
+       p.electricity_price, p.water_price
+FROM rooms r JOIN properties p ON r.property_id = p.id
+${whereSql} ${orderSql} LIMIT 4`;
+
+    let matched = dbEngine.query<ChatbotRoomCard>(fullSql, params);
+    let fallbackNote = "";
+    if (matched.length === 0) {
+      // Smart graceful relaxation: return closest available rooms!
+      matched = dbEngine.query<ChatbotRoomCard>(
+        `SELECT r.id, r.room_code, r.name, p.name AS property_name, p.district,
+                r.area_m2, r.base_price, r.max_occupants, r.status, r.amenities,
+                p.electricity_price, p.water_price
+         FROM rooms r JOIN properties p ON r.property_id = p.id
+         WHERE r.status = 'AVAILABLE' ORDER BY r.base_price ASC LIMIT 4`
+      );
+      fallbackNote = "Không có phòng trống khớp 100% tất cả điều kiện, nhưng dưới đây là **các phòng trống gần nhất** bạn có thể tham khảo:\n";
+    }
+
+    if (matched.length > 0) {
+      nextContext.lastRoomCode = matched[0].room_code;
+      return {
+        text:
+          fallbackNote ||
+          `✨ Tôi tìm thấy **${matched.length} phòng phù hợp nhất** trong cơ sở dữ liệu SQL. Bạn bấm trực tiếp vào thẻ phòng bên dưới để xem ảnh & đặt lịch xem ngay:`,
+        rooms: matched,
+        sqlUsed: fullSql,
+        suggestions: [
+          `Ước tính chi phí 1 tháng phòng ${matched[0].room_code}`,
+          matched.length >= 2
+            ? `So sánh ${matched[0].room_code} và ${matched[1].room_code}`
+            : "Bảng giá điện nước & dịch vụ?",
+          "Nội quy và giờ giấc khu trọ?",
+        ],
+        nextContext,
+      };
+    }
   }
 
-  if (norm.includes("su co") || norm.includes("hong") || norm.includes("sua chua")) {
-    return "🔧 Khi gặp sự cố điện nước, máy lạnh hay nội thất, bạn hãy đăng nhập tài khoản Người thuê → chọn mục **Sự cố & Sửa chữa** → bấm **Gửi yêu cầu mới**. Chủ trọ sẽ nhận thông báo thời gian thực và cử kỹ thuật viên hỗ trợ trong 24h.";
-  }
+  // Fallback intelligent guide
+  return {
+    text:
+      `Tôi chưa hiểu rõ hết ý bạn, nhưng tôi có thể trả lời chính xác từ cơ sở dữ liệu SQL nếu bạn hỏi theo các gợi ý sau:\n` +
+      `• **Tìm phòng thông minh:** *"Tìm phòng có ban công dưới 4 triệu ở Thủ Đức"* hoặc *"Phòng ở được 3 người"*\n` +
+      `• **So sánh & Tính tiền:** *"So sánh A103 và A204"* hoặc *"Ước tính chi phí 1 tháng phòng B202"*\n` +
+      `• **Dịch vụ & Nội quy:** *"Giá điện nước WiFi bao nhiêu?"* hoặc *"Nội quy khu trọ"*` +
+      (isManager ? `\n• **Quản trị kinh doanh:** *"Tháng này phòng nào chưa đóng tiền?"*, *"Lợi nhuận 6 tháng?"*` : ""),
+    suggestions: [
+      "Tìm phòng trống dưới 4 triệu ở Thủ Đức",
+      "Phòng có thang máy ở Bình Thạnh",
+      "Ước tính chi phí 1 tháng phòng A204",
+      "Bảng giá điện nước & nội quy?",
+    ],
+    nextContext,
+  };
+}
 
-  return `Xin chào! Tôi là **TroSmart AI Chatbot** 🤖.\nTôi có thể giải đáp ngay cho bạn:\n• "Hiện còn những phòng trống nào và giá bao nhiêu?"\n• "Bảng giá điện, nước, WiFi và giữ xe?"\n• "Nội quy và giờ giấc khu trọ?"\n• "Kiểm tra hóa đơn tiền phòng của tôi"\n• "Cách báo sự cố sửa chữa"`;
+export function answerChatbotQuestion(message: string, tenantId?: number | null): string {
+  return smartChatbotReply(message, { tenantId }).text;
 }
 
 export function formatAnomalySummary(alerts: AnomalyAlert[]): string {
